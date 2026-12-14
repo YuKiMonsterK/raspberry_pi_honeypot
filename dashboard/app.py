@@ -1,4 +1,6 @@
 import json
+import time
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 
@@ -9,17 +11,14 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# 2. 注入客製化 CSS（簡潔專業風 SaaS 控制台，無 Emoji 幹擾）
+# 2. 注入客製化 CSS（簡潔專業風 SaaS 控制台）
 st.markdown("""
     <style>
-    /* 全域背景：清爽淺灰 */
     .stApp {
         background-color: #f8fafc;
         color: #0f172a;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-    
-    /* 頂部 Header */
     .main-header {
         background-color: #ffffff;
         border: 1px solid #e2e8f0;
@@ -32,7 +31,6 @@ st.markdown("""
         align-items: center;
         justify-content: space-between;
     }
-    
     .main-title {
         color: #0f172a;
         font-size: 1.4rem;
@@ -40,14 +38,11 @@ st.markdown("""
         letter-spacing: -0.02em;
         margin: 0;
     }
-
     .subtitle {
         color: #64748b;
         font-size: 0.85rem;
         margin-top: 4px;
     }
-
-    /* 狀態標籤 */
     .status-badge {
         background-color: #f0fdf4;
         color: #166534;
@@ -57,8 +52,6 @@ st.markdown("""
         font-weight: 600;
         border: 1px solid #bbf7d0;
     }
-
-    /* 指標卡片 (Metric Cards) */
     div[data-testid="stMetric"] {
         background-color: #ffffff;
         border: 1px solid #e2e8f0;
@@ -66,7 +59,6 @@ st.markdown("""
         padding: 14px 18px;
         box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.04);
     }
-    
     div[data-testid="stMetric"] label {
         color: #64748b !important;
         font-size: 0.82rem !important;
@@ -74,14 +66,11 @@ st.markdown("""
         text-transform: uppercase;
         letter-spacing: 0.05em;
     }
-
     div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
         color: #1e293b !important;
         font-size: 1.75rem !important;
         font-weight: 700 !important;
     }
-
-    /* 區塊標題 */
     .stMarkdown h3 {
         color: #0f172a !important;
         font-size: 1.1rem !important;
@@ -89,42 +78,46 @@ st.markdown("""
         margin-top: 6px !important;
         margin-bottom: 14px !important;
     }
-
-    /* 標籤頁 (Tabs) 樣式美化 */
     button[data-baseweb="tab"] {
         font-size: 0.95rem !important;
         font-weight: 600 !important;
         color: #64748b !important;
     }
-
     button[aria-selected="true"] {
         color: #2563eb !important;
     }
     </style>
 """, unsafe_allow_html=True)
 
-# 3. 側邊欄控制台 (Sidebar)
+# 3. 側邊欄控制台
 with st.sidebar:
     st.markdown("### 控制台設定")
     
-    # Live Demo 專用一鍵刷新按鈕
-    if st.button("重新載入最新日誌", type="primary", use_container_width=True):
+    # 自動刷新與手動刷新設定
+    auto_refresh = st.toggle("每 5 秒自動刷新", value=True)
+    if st.button("立即重新載入日誌", type="primary", use_container_width=True):
         st.rerun()
         
     st.markdown("---")
     
-    # 允許動態調整日誌路徑（方便部署到樹莓派時切換路徑）
-    log_file = st.text_input("日誌檔案路徑", value="/logs/cowrie.json")
+    # Docker 容器內掛載路徑預設為 /logs/cowrie.json
+    log_path_input = st.text_input("日誌檔案路徑", value="/logs/cowrie.json")
     top_n = st.slider("排行榜顯示數量", min_value=3, max_value=10, value=5)
     
     st.markdown("---")
     st.caption("專案角色：成員 D (數據工程與視覺化)")
     st.caption("資料來源：Cowrie Honeypot Log")
 
-# 4. 讀取日誌（具備純文字報錯行過濾容錯機制）
+# 4. 使用 pathlib 讀取日誌（具備純文字雜訊過濾機制）
+log_file = Path(log_path_input)
 data = []
+
+if not log_file.exists():
+    st.error(f"找不到 `{log_file}` 檔案，請確認 Docker Volume 掛載或檔案路徑是否正確。")
+    st.stop()
+
 try:
-    with open(log_file, "r", encoding="utf-8") as f:
+    with log_file.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
@@ -134,13 +127,13 @@ try:
                     continue
                     
     if not data:
-        st.warning(f"檔案 `{log_file}` 中尚未包含有效的 JSON 數據，請先進行連線測試後再刷新頁面。")
+        st.warning(f"檔案 `{log_file}` 中尚未包含有效的 JSON 數據，等待攻擊連線中...")
+        if auto_refresh:
+            time.sleep(5)
+            st.rerun()
         st.stop()
         
     df = pd.DataFrame(data)
-except FileNotFoundError:
-    st.error(f"找不到 `{log_file}` 檔案，請確認檔案路徑是否正確。")
-    st.stop()
 except Exception as e:
     st.error(f"解析失敗：{e}")
     st.stop()
@@ -150,7 +143,7 @@ st.markdown("""
     <div class="main-header">
         <div>
             <div class="main-title">Cowrie 蜜罐威脅即時監控儀表板</div>
-            <div class="subtitle">即時捕獲入侵行為 / 帳密爆破統計 / 攻擊指令歷程分析</div>
+            <div class="subtitle">即時捕獲入侵行為 / 帳密爆破統計 / 攻擊時序與指令分析</div>
         </div>
         <div>
             <span class="status-badge">系統監控中 (LIVE)</span>
@@ -175,10 +168,26 @@ c4.metric("成功侵入次數", f"{success_logins}")
 st.markdown("<br>", unsafe_allow_html=True)
 
 # 6. 頁籤分類
-tab1, tab2, tab3 = st.tabs(["威脅特徵統計", "終端機指令歷程", "原始日誌明細"])
+tab1, tab2, tab3 = st.tabs(["威脅特徵與時序統計", "終端機指令歷程", "原始日誌明細"])
 
 with tab1:
-    # 第一排：帳號 Top N 與 密碼 Top N 並列
+    # 新增：攻擊時序圖 (X軸: 時間, Y軸: 攻擊事件數量)
+    st.subheader("攻擊事件時間分佈（時序圖）")
+    if "timestamp" in df.columns:
+        ts_df = df.copy()
+        ts_df["dt"] = pd.to_datetime(ts_df["timestamp"], errors="coerce")
+        ts_df = ts_df.dropna(subset=["dt"])
+        if not ts_df.empty:
+            # 依「分鐘」聚合統計事件數量，讓折線圖清晰好讀
+            time_series = ts_df.set_index("dt").resample("1min").size().reset_index(name="攻擊事件數量")
+            time_series = time_series.rename(columns={"dt": "時間"})
+            st.line_chart(time_series.set_index("時間"), color="#2563eb")
+        else:
+            st.info("時間格式無法解析，暫無時序數據。")
+    
+    st.markdown("---")
+
+    # 帳號 Top N 與 密碼 Top N 並列
     col_user, col_pwd = st.columns(2)
     
     with col_user:
@@ -211,7 +220,7 @@ with tab1:
 
     st.markdown("---")
 
-    # 第二排：攻擊來源 IP 活躍度排名
+    # 攻擊來源 IP 活躍度排名
     st.subheader("攻擊來源 IP 分佈與活躍度排名")
     if "src_ip" in df.columns:
         ip_counts = df["src_ip"].value_counts().reset_index()
@@ -235,7 +244,6 @@ with tab2:
     if "eventid" in df.columns:
         cmd_df = df[df["eventid"] == "cowrie.command.input"]
         if not cmd_df.empty and "input" in cmd_df.columns:
-            # 讓最新輸入的指令排在最前面，方便 Live Demo 展示
             cmd_display = cmd_df[["timestamp", "src_ip", "input"]].iloc[::-1].rename(
                 columns={
                     "timestamp": "時間 (Timestamp)",
@@ -265,5 +273,9 @@ with tab3:
         selected_event = st.selectbox("篩選事件類型 (Event ID)", event_types)
         
         filtered_df = df if selected_event == "全部 (ALL)" else df[df["eventid"] == selected_event]
-        # 原始日誌同樣讓最新紀錄顯示在最上方
         st.dataframe(filtered_df.iloc[::-1], use_container_width=True, hide_index=True)
+
+# 7. 自動刷新觸發器（每 5 秒重跑一次讀取最新日誌）
+if auto_refresh:
+    time.sleep(5)
+    st.rerun()
