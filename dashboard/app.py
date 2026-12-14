@@ -9,7 +9,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# 2. 注入客製化 CSS（簡潔專業風 SaaS 控制台）
+# 2. 注入客製化 CSS（簡潔專業風 SaaS 控制台，無 Emoji 幹擾）
 st.markdown("""
     <style>
     /* 全域背景：清爽淺灰 */
@@ -103,28 +103,43 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# 3. 讀取日誌
-log_file = "cowrie.json"
-data = []
+# 3. 側邊欄控制台 (Sidebar)
+with st.sidebar:
+    st.markdown("### 控制台設定")
+    
+    # Live Demo 專用一鍵刷新按鈕
+    if st.button("重新載入最新日誌", type="primary", use_container_width=True):
+        st.rerun()
+        
+    st.markdown("---")
+    
+    # 允許動態調整日誌路徑（方便部署到樹莓派時切換路徑）
+    log_file = st.text_input("日誌檔案路徑", value="~/raspberry_pi_honeypot/honeypot/logs/cowrie.json")
+    top_n = st.slider("排行榜顯示數量", min_value=3, max_value=10, value=5)
+    
+    st.markdown("---")
+    st.caption("專案角色：成員 D (數據工程與視覺化)")
+    st.caption("資料來源：Cowrie Honeypot Log")
 
+# 4. 讀取日誌（具備純文字報錯行過濾容錯機制）
+data = []
 try:
     with open(log_file, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            # 判斷是否為 JSON 格式（以 { 開頭並以 } 結尾）
             if line.startswith("{") and line.endswith("}"):
                 try:
                     data.append(json.loads(line))
                 except json.JSONDecodeError:
-                    continue  # 若解析失敗則自動跳過該行
+                    continue
                     
     if not data:
-        st.warning("⚠️ 檔案中未發現任何有效的 JSON 日誌數據！")
+        st.warning(f"檔案 `{log_file}` 中尚未包含有效的 JSON 數據，請先進行連線測試後再刷新頁面。")
         st.stop()
         
     df = pd.DataFrame(data)
 except FileNotFoundError:
-    st.error(f"找不到 `{log_file}` 檔案，請確認檔案與 app.py 放在同一個目錄下。")
+    st.error(f"找不到 `{log_file}` 檔案，請確認檔案路徑是否正確。")
     st.stop()
 except Exception as e:
     st.error(f"解析失敗：{e}")
@@ -135,20 +150,13 @@ st.markdown("""
     <div class="main-header">
         <div>
             <div class="main-title">Cowrie 蜜罐威脅即時監控儀表板</div>
-            <div class="subtitle">即時捕獲入侵行為 / 密碼爆破統計 / 攻擊指令歷程分析</div>
+            <div class="subtitle">即時捕獲入侵行為 / 帳密爆破統計 / 攻擊指令歷程分析</div>
         </div>
         <div>
             <span class="status-badge">系統監控中 (LIVE)</span>
         </div>
     </div>
 """, unsafe_allow_html=True)
-
-# 側邊欄 (Sidebar)
-with st.sidebar:
-    st.markdown("### 控制台設定")
-    st.markdown("---")
-    top_n = st.slider("排行榜顯示數量", min_value=3, max_value=10, value=5)
-    st.markdown("---")
 
 # 數據計算
 total_logs = len(df)
@@ -157,7 +165,7 @@ login_df = df[df["eventid"].str.contains("login", na=False)] if "eventid" in df.
 total_logins = len(login_df)
 success_logins = len(df[df["eventid"] == "cowrie.login.success"]) if "eventid" in df.columns else 0
 
-# 4. 頂部 KPI 卡片
+# 5. 頂部 KPI 卡片
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("日誌紀錄總筆數", f"{total_logs:,}")
 c2.metric("攻擊來源 IP 數", f"{unique_ips}")
@@ -166,14 +174,29 @@ c4.metric("成功侵入次數", f"{success_logins}")
 
 st.markdown("<br>", unsafe_allow_html=True)
 
-# 5. 頁籤分類
+# 6. 頁籤分類
 tab1, tab2, tab3 = st.tabs(["威脅特徵統計", "終端機指令歷程", "原始日誌明細"])
 
 with tab1:
-    col_left, col_right = st.columns([1, 1])
+    # 第一排：帳號 Top N 與 密碼 Top N 並列
+    col_user, col_pwd = st.columns(2)
     
-    with col_left:
-        st.subheader(f"被嘗試最多次的密碼 Top {top_n}")
+    with col_user:
+        st.subheader(f"嘗試帳號排行 Top {top_n}")
+        if "username" in df.columns and not df["username"].dropna().empty:
+            user_counts = (
+                df[df["username"].notna()]["username"]
+                .value_counts()
+                .head(top_n)
+                .reset_index()
+            )
+            user_counts.columns = ["帳號", "嘗試次數"]
+            st.bar_chart(user_counts.set_index("帳號"), color="#0ea5e9")
+        else:
+            st.info("尚無登入帳號相關數據")
+
+    with col_pwd:
+        st.subheader(f"嘗試密碼排行 Top {top_n}")
         if "password" in df.columns and not df["password"].dropna().empty:
             pwd_counts = (
                 df[df["password"].notna()]["password"]
@@ -186,31 +209,34 @@ with tab1:
         else:
             st.info("尚無登入密碼相關數據")
 
-    with col_right:
-        st.subheader("攻擊來源 IP 活躍度排名")
-        if "src_ip" in df.columns:
-            ip_counts = df["src_ip"].value_counts().reset_index()
-            ip_counts.columns = ["來源 IP", "活動次數"]
-            st.dataframe(
-                ip_counts,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "活動次數": st.column_config.ProgressColumn(
-                        "活動次數",
-                        format="%d",
-                        min_value=0,
-                        max_value=int(ip_counts["活動次數"].max() if not ip_counts.empty else 10),
-                    ),
-                }
-            )
+    st.markdown("---")
+
+    # 第二排：攻擊來源 IP 活躍度排名
+    st.subheader("攻擊來源 IP 分佈與活躍度排名")
+    if "src_ip" in df.columns:
+        ip_counts = df["src_ip"].value_counts().reset_index()
+        ip_counts.columns = ["來源 IP", "活動次數"]
+        st.dataframe(
+            ip_counts,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "活動次數": st.column_config.ProgressColumn(
+                    "活動次數",
+                    format="%d",
+                    min_value=0,
+                    max_value=int(ip_counts["活動次數"].max() if not ip_counts.empty else 10),
+                ),
+            }
+        )
 
 with tab2:
-    st.subheader("攻擊者侵入後執行的 Terminal 指令")
+    st.subheader("攻擊者侵入後執行的 Terminal 指令（最新在最上方）")
     if "eventid" in df.columns:
         cmd_df = df[df["eventid"] == "cowrie.command.input"]
         if not cmd_df.empty and "input" in cmd_df.columns:
-            cmd_display = cmd_df[["timestamp", "src_ip", "input"]].rename(
+            # 讓最新輸入的指令排在最前面，方便 Live Demo 展示
+            cmd_display = cmd_df[["timestamp", "src_ip", "input"]].iloc[::-1].rename(
                 columns={
                     "timestamp": "時間 (Timestamp)",
                     "src_ip": "來源 IP",
@@ -239,4 +265,5 @@ with tab3:
         selected_event = st.selectbox("篩選事件類型 (Event ID)", event_types)
         
         filtered_df = df if selected_event == "全部 (ALL)" else df[df["eventid"] == selected_event]
-        st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+        # 原始日誌同樣讓最新紀錄顯示在最上方
+        st.dataframe(filtered_df.iloc[::-1], use_container_width=True, hide_index=True)
