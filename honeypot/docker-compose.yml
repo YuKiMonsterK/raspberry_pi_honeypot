@@ -1,10 +1,11 @@
 services:
   cowrie:
-    image: cowrie/cowrie:latest
+    image: cowrie/cowrie@sha256:797d45ca8823d313bec0994232b982f3b99412d4e68e234608d6c1f78d32e3fe
     container_name: cowrie
-    restart: unless-stopped
+    restart: always
     ports:
-      - "22:2222"
+      - "${HONEYPOT_BIND_IP:?HONEYPOT_BIND_IP is required}:22:2222"
     volumes:
       - ./logs:/cowrie/cowrie-git/var/log/cowrie
       - ./etc/userdb.txt:/cowrie/cowrie-git/etc/userdb.txt:ro
+      - ./etc/cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
