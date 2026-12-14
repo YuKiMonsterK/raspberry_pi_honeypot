@@ -5,3 +5,7 @@ __pycache__/
 venv/
 .env
 .DS_Store
+
+# Cowrie runtime logs
+/honeypot/logs/
+/honeypot/.env
