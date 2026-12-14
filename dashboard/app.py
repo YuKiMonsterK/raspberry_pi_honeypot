@@ -114,7 +114,7 @@ with st.sidebar:
     st.markdown("---")
     
     # 允許動態調整日誌路徑（方便部署到樹莓派時切換路徑）
-    log_file = st.text_input("日誌檔案路徑", value="~/raspberry_pi_honeypot/honeypot/logs/cowrie.json")
+    log_file = st.text_input("日誌檔案路徑", value="/logs/cowrie.json")
     top_n = st.slider("排行榜顯示數量", min_value=3, max_value=10, value=5)
     
     st.markdown("---")
