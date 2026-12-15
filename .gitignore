@@ -9,3 +9,6 @@ venv/
 # Cowrie runtime logs
 /honeypot/logs/
 /honeypot/.env
+# Cowrie captured files and backups
+/honeypot/downloads/
+/honeypot/backup/

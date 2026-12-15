@@ -3,9 +3,26 @@ services:
     image: cowrie/cowrie@sha256:797d45ca8823d313bec0994232b982f3b99412d4e68e234608d6c1f78d32e3fe
     container_name: cowrie
     restart: always
+    cpus: "1.0"
+    mem_limit: 512m
     ports:
       - "${HONEYPOT_BIND_IP:?HONEYPOT_BIND_IP is required}:22:2222"
     volumes:
-      - ./logs:/cowrie/cowrie-git/var/log/cowrie
+      - ../../honeypot/logs:/cowrie/cowrie-git/var/log/cowrie
       - ./etc/userdb.txt:/cowrie/cowrie-git/etc/userdb.txt:ro
       - ./etc/cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dashboard:
+    build:
+      context: ../dashboard
+    container_name: honeypot-dashboard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ../../honeypot/logs:/logs:ro
