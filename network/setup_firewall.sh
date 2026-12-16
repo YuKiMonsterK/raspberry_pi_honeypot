@@ -13,19 +13,19 @@
 #  【規則總覽】
 #   入站：
 #     22222/tcp  管理用 SSH  → 只允許從 tailscale0 進來（成員 A 使用）
-#     22/tcp     Cowrie 蜜罐 → 僅允許來自 tailscale0（並可限定 TRUSTED_PROXY_IPS 為 AWS EC2 中繼）
-#     8501/tcp   Streamlit   → 只允許從 tailscale0 進來
+#     22/tcp     Cowrie 蜜罐 → 僅允許來自 tailscale0（必須指定 AWS EC2 中繼的 TRUSTED_PROXY_IPS）
+#     8501/tcp   Streamlit   → 由 Compose 綁定 IPv4 loopback
 #     其餘一律拒絕
 #   出站（防跳板 Egress Filtering - IPv4 & IPv6 雙重隔離）：
 #     主機：預設拒絕；僅放行 DNS、NTP、DHCP、Tailscale、(選用) 80/443
 #     容器：預設全部拒絕主動對外、對宿主機、對宿舍區網及對 Tailscale 設備的連線，
-#           僅放行「既有已建立連線的回應（ESTABLISHED,RELATED）」
+#           僅放行「既有已建立連線的回應（ESTABLISHED）」
 #
 #  【用法】
 #     sudo ./setup_firewall.sh               # 套用設定（建議使用）
 #     sudo ./setup_firewall.sh --status      # 只顯示目前狀態與鏈順序
-#     sudo ./setup_firewall.sh --rollback    # 緊急回滾（關閉防火牆）
-#     sudo ./setup_firewall.sh --no-watchdog # 不啟用自動回滾（不建議）
+#     sudo ./setup_firewall.sh --rollback    # 緊急回滾（停止 Cowrie、還原 UFW）
+#     sudo ./setup_firewall.sh --no-watchdog # 略過互動確認
 #==============================================================================
 
 set -Eeuo pipefail
@@ -39,7 +39,6 @@ DASHBOARD_PORT="${DASHBOARD_PORT:-8501}"       # Streamlit 儀表板埠
 TS_IF="${TS_IF:-tailscale0}"                   # Tailscale 虛擬網卡名稱
 
 ALLOW_HOST_WEB_OUT="${ALLOW_HOST_WEB_OUT:-yes}"
-ALLOW_CONTAINER_DNS_NTP="${ALLOW_CONTAINER_DNS_NTP:-no}"
 ADMIN_ALLOW_ANYWHERE="${ADMIN_ALLOW_ANYWHERE:-no}"
 TRUSTED_PROXY_IPS="${TRUSTED_PROXY_IPS:-}"      # 可信 PROXY Protocol 來源 IP（空白或逗號分隔）
 WATCHDOG_SECS="${WATCHDOG_SECS:-180}"
@@ -50,10 +49,12 @@ WATCHDOG_SECS="${WATCHDOG_SECS:-180}"
 EGRESS_BIN="/usr/local/sbin/honeypot-egress.sh"
 EGRESS_CONF="/etc/honeypot-egress.conf"
 EGRESS_UNIT="/etc/systemd/system/honeypot-egress.service"
+SENSOR_UNIT="/etc/systemd/system/honeypot-sensor.service"
 EGRESS_TIMER="/etc/systemd/system/honeypot-egress-guard.timer"
 EGRESS_GUARD_UNIT="/etc/systemd/system/honeypot-egress-guard.service"
-BACKUP_DIR="/root/firewall-backup-$(date +%Y%m%d-%H%M%S)"
-CONFIRM_FILE="/run/setup_firewall.confirmed"
+BACKUP_DIR=""
+LAST_BACKUP="/root/honeypot-firewall-backup"
+export LC_ALL=C
 
 MODE="apply"
 WATCHDOG=1
@@ -89,25 +90,37 @@ on_exit() {
   local rc=$?
   if (( rc != 0 && FW_TOUCHED == 1 && FINISHED == 0 )); then
     warn "腳本異常結束（代碼 ${rc}），自動回滾防火牆以避免鎖死..."
-    do_rollback
+    do_rollback || warn "UFW 回滾未完成，請從主機主控台檢查"
   fi
 }
 trap on_exit EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' HUP INT TERM
+
+stop_cowrie() {
+  local names
+  names="$(docker ps -a --filter 'name=^/cowrie$' --format '{{.Names}}')" || return 1
+  if [[ "$names" == cowrie ]]; then
+    docker update --restart=no cowrie >/dev/null || return 1
+    docker stop cowrie >/dev/null || return 1
+  fi
+}
 
 do_rollback() {
-  local ufw_bin
-  ufw_bin="$(command -v ufw || true)"
-  [[ -n "$ufw_bin" ]] && "$ufw_bin" --force disable >/dev/null 2>&1 || true
-  if [[ -x "$EGRESS_BIN" ]]; then
-    "$EGRESS_BIN" stop >/dev/null 2>&1 || true
+  systemctl stop honeypot-sensor.service 2>/dev/null || true
+  systemctl stop honeypot-egress-guard.timer honeypot-egress.service 2>/dev/null || true
+  rm -f /run/honeypot-firewall.policy
+  stop_cowrie || { warn "無法確認 Cowrie 已停止，保留現有規則"; return 1; }
+  local backup
+  backup="$(cat "$LAST_BACKUP")" || return 1
+  [[ -d "$backup/ufw" && -f "$backup/default-ufw" ]] || return 1
+  cp -a "$backup/ufw/." /etc/ufw/ || return 1
+  cp -a "$backup/default-ufw" /etc/default/ufw || return 1
+  if grep -qx 'Status: active' "$backup/ufw-status.txt"; then
+    ufw --force enable >/dev/null && ufw reload >/dev/null || return 1
+  else
+    ufw --force disable >/dev/null || return 1
   fi
-  systemctl stop honeypot-egress-guard.timer >/dev/null 2>&1 || true
-  systemctl disable honeypot-egress-guard.timer >/dev/null 2>&1 || true
-  systemctl disable honeypot-egress.service >/dev/null 2>&1 || true
-  logger -t setup_firewall "防火牆已回滾（UFW 停用、蜜罐出站規則移除）" 2>/dev/null || true
-  warn "已回滾：UFW 已停用、蜜罐出站規則已移除。"
-  warn "原始設定備份位於 /root/firewall-backup-*/ 目錄。"
+  warn "已還原原有 UFW 設定，Cowrie 維持停止。"
 }
 
 #------------------------------------------------------------------------------
@@ -116,6 +129,7 @@ do_rollback() {
 for arg in "$@"; do
   case "$arg" in
     --status)      MODE="status" ;;
+    --refresh-egress) MODE="refresh-egress" ;;
     --rollback)    MODE="rollback" ;;
     --no-watchdog) WATCHDOG=0 ;;
     -h|--help)     usage; exit 0 ;;
@@ -159,11 +173,16 @@ if [[ "$MODE" == "status" ]]; then
   exit 0
 fi
 
+exec 9>/run/honeypot-firewall.lock
+flock -n 9 || die "另一個防火牆操作正在執行"
+
 if [[ "$MODE" == "rollback" ]]; then
-  do_rollback
+  do_rollback || die "無法還原備份，請檢查主機防火牆與 Cowrie 狀態"
   show_status
   exit 0
 fi
+
+[[ "$MODE" != "refresh-egress" ]] || die "請使用完整流程更新 UFW 與容器隔離"
 
 #------------------------------------------------------------------------------
 # 7. 事前檢查
@@ -181,6 +200,17 @@ is_tailscale_ip() {
 
 preflight() {
   info "進行事前檢查..."
+  TRUSTED_PROXY_IPS="$(python3 - "$TRUSTED_PROXY_IPS" <<'PY'
+import ipaddress
+import sys
+
+addresses = [ipaddress.ip_address(value) for value in sys.argv[1].replace(",", " ").split()]
+if not addresses or any(address not in ipaddress.ip_network("100.64.0.0/10") for address in addresses):
+    sys.exit("請指定 AWS 中繼的 Tailscale IPv4 位址")
+print(" ".join(dict.fromkeys(map(str, addresses))))
+PY
+)" || die "TRUSTED_PROXY_IPS 必須是非空的 AWS 中繼 IPv4 清單"
+  [[ "$ADMIN_ALLOW_ANYWHERE" == no ]] || die "管理 SSH 必須限制於 Tailscale"
 
   if ! command -v ufw >/dev/null 2>&1; then
     info "未安裝 ufw，嘗試自動安裝..."
@@ -205,7 +235,7 @@ preflight() {
   for p in $HONEYPOT_PORTS; do
     out="$(ss -Hltnp "sport = :${p}" || true)"
     if [[ "$out" == *sshd* ]]; then
-      warn "Port ${p} 上偵測到真實 sshd！蜜罐埠應只由 Cowrie 容器使用，請檢查 sshd_config。"
+      die "蜜罐埠 ${p} 偵測到真實 sshd"
     fi
   done
 
@@ -218,7 +248,7 @@ preflight() {
   fi
 
   if ! systemctl is-active --quiet docker; then
-    warn "Docker 目前未運作；蜜罐出站規則會在 Docker 啟動後自動套用。"
+    die "Docker 必須運作，才能確認 Cowrie 已停止"
   fi
 }
 
@@ -226,12 +256,14 @@ preflight() {
 # 8. 備份現有設定
 #------------------------------------------------------------------------------
 backup_current() {
+  BACKUP_DIR="$(mktemp -d /root/firewall-backup-XXXXXXXX)"
   info "備份現有防火牆設定到 ${BACKUP_DIR} ..."
-  mkdir -p "$BACKUP_DIR"
   cp -a /etc/ufw "$BACKUP_DIR/ufw"
+  cp -a /etc/default/ufw "$BACKUP_DIR/default-ufw"
   iptables-save  > "$BACKUP_DIR/iptables.rules"  2>/dev/null || true
   ip6tables-save > "$BACKUP_DIR/ip6tables.rules" 2>/dev/null || true
-  ufw status verbose > "$BACKUP_DIR/ufw-status.txt" 2>&1 || true
+  ufw status verbose > "$BACKUP_DIR/ufw-status.txt"
+  printf '%s\n' "$BACKUP_DIR" > "$LAST_BACKUP"
   ok "備份完成"
 }
 
@@ -254,49 +286,7 @@ configure_ufw() {
   ufw allow out on lo >/dev/null
 
   # ================= 入站規則 =================
-  # (1) 管理 SSH：成員 A 透過 Tailscale 連線
-  if [[ "$ADMIN_ALLOW_ANYWHERE" == "yes" ]]; then
-    warn "ADMIN_ALLOW_ANYWHERE=yes：管理 SSH 對所有來源開放（安全性較低）"
-    ufw allow in to any port "$SSH_ADMIN_PORT" proto tcp comment 'Admin SSH (any)' >/dev/null
-  else
-    ufw allow in on "$TS_IF" to any port "$SSH_ADMIN_PORT" proto tcp comment 'Admin SSH via Tailscale' >/dev/null
-  fi
-
-  # (2) 蜜罐埠（PROXY Protocol 端點：僅限透過 tailscale0 連入，可再以 TRUSTED_PROXY_IPS 限定 AWS EC2 中繼）
-  local p proxy_ip trusted_list
-  trusted_list="${TRUSTED_PROXY_IPS//,/ }"
-  if [[ -n "${trusted_list// /}" ]]; then
-    for p in $HONEYPOT_PORTS; do
-      for proxy_ip in $trusted_list; do
-        ufw allow in on "$TS_IF" from "$proxy_ip" to any port "$p" proto tcp comment 'Cowrie PROXY Protocol trusted relay' >/dev/null
-      done
-    done
-  else
-    warn "未設定 TRUSTED_PROXY_IPS：蜜罐埠 (${HONEYPOT_PORTS}) 對 ${TS_IF} 全網段開放，建議指定 AWS EC2 Tailscale IP 以完整限制 PROXY Protocol 來源"
-    for p in $HONEYPOT_PORTS; do
-      ufw allow in on "$TS_IF" to any port "$p" proto tcp comment 'Cowrie honeypot via Tailscale' >/dev/null
-    done
-  fi
-
-  # (3) Streamlit 儀表板：僅限 Tailscale
-  ufw allow in on "$TS_IF" to any port "$DASHBOARD_PORT" proto tcp comment 'Streamlit via Tailscale' >/dev/null
-
-  # (4) 暫時放行目前非 Tailscale 管理連線，避免中斷
-  local peers peer ip
-  peers="$(ss -Htn state established "( sport = :${SSH_ADMIN_PORT} )" | awk '{print $4}' | sort -u || true)"
-  if [[ -n "$peers" && "$ADMIN_ALLOW_ANYWHERE" != "yes" ]]; then
-    while read -r peer; do
-      [[ -n "$peer" ]] || continue
-      ip="${peer%:*}"; ip="${ip#[}"; ip="${ip%]}"; ip="${ip#::ffff:}"
-      if is_tailscale_ip "$ip"; then
-        info "目前管理連線來自 Tailscale（${ip}），無須額外白名單"
-      else
-        warn "目前管理連線來自非 Tailscale 位址 ${ip}，暫時加入白名單（確認穩定後請手動刪除）"
-        ufw allow from "$ip" to any port "$SSH_ADMIN_PORT" proto tcp comment 'TEMP-current-ssh-session' >/dev/null
-      fi
-    done <<< "$peers"
-  fi
-
+  ufw allow in on "$TS_IF" to any port "$SSH_ADMIN_PORT" proto tcp >/dev/null
   # ================= 出站規則（主機本身）=================
   ufw allow out to any port 53  proto udp comment 'DNS'  >/dev/null
   ufw allow out to any port 53  proto tcp comment 'DNS (TCP)' >/dev/null
@@ -327,7 +317,6 @@ install_egress_service() {
 TS_IF="${TS_IF}"
 HONEYPOT_PORTS="${HONEYPOT_PORTS}"
 DASHBOARD_PORT="${DASHBOARD_PORT}"
-ALLOW_CONTAINER_DNS_NTP="${ALLOW_CONTAINER_DNS_NTP}"
 TRUSTED_PROXY_IPS="${TRUSTED_PROXY_IPS}"
 EOF
   chmod 644 "$EGRESS_CONF"
@@ -338,9 +327,10 @@ EOF
 set -euo pipefail
 # shellcheck disable=SC1091
 source /etc/honeypot-egress.conf
+export LC_ALL=C
 
 CHAIN="HONEYPOT-EGRESS"
-BRIDGES=("docker0" "br-+")
+BRIDGES=("br-cowrie")
 
 ipt4() { iptables -w 5 "$@"; }
 ipt6() { ip6tables -w 5 "$@"; }
@@ -360,21 +350,21 @@ ensure_forward_order() {
 }
 
 apply_family_rules() {
-  local family="$1"   # v4 | v6
+  local family="$1" b net   # v4 | v6
   local cmd="ipt4"
   [[ "$family" == "v6" ]] && cmd="ipt6"
 
   ensure_forward_order "$cmd"
+  if [[ "$($cmd -S INPUT | awk '$1=="-A" && !seen++ {print}')" != '-A INPUT -i br-cowrie -j DROP' ]]; then
+    $cmd -I INPUT 1 -i br-cowrie -j DROP
+  fi
 
   $cmd -N "$CHAIN" 2>/dev/null || $cmd -F "$CHAIN"
 
   # [1] 既有連線的回應一律放行（確保外部經 AWS EC2 中繼連入 Cowrie 後能正常回傳 SSH 封包）
-  $cmd -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  $cmd -A "$CHAIN" -m conntrack --ctstate ESTABLISHED -j RETURN
 
-  # [2] 同一個橋接網路內的容器互通（若有多容器協作需求）
-  for b in "${BRIDGES[@]}"; do
-    $cmd -A "$CHAIN" -i "$b" -o "$b" -j RETURN
-  done
+  # [2] 不為同一個橋接網路的容器互通開例外，避免蜜罐橫向存取其他容器。
 
   # [3] 明確阻斷容器主動存取宿舍區網、宿主機私網、Tailscale 網段（防橫向移動）
   if [[ "$family" == "v4" ]]; then
@@ -395,15 +385,6 @@ apply_family_rules() {
     done
   fi
 
-  # [4] （選用）容器 DNS / NTP 出站
-  if [[ "${ALLOW_CONTAINER_DNS_NTP}" == "yes" ]]; then
-    for b in "${BRIDGES[@]}"; do
-      $cmd -A "$CHAIN" -i "$b" -p udp --dport 53  -j RETURN
-      $cmd -A "$CHAIN" -i "$b" -p tcp --dport 53  -j RETURN
-      $cmd -A "$CHAIN" -i "$b" -p udp --dport 123 -j RETURN
-    done
-  fi
-
   # [5]【防跳板核心】容器主動發起的其他所有對外連線（含網際網路）：記錄後丟棄
   for b in "${BRIDGES[@]}"; do
     $cmd -A "$CHAIN" -i "$b" -m limit --limit 6/min --limit-burst 10 \
@@ -411,39 +392,16 @@ apply_family_rules() {
     $cmd -A "$CHAIN" -i "$b" -j DROP
   done
 
-  # [6] 入站精準放行：
-  #     - 儀表板埠：僅限來自 Tailscale 介面
-  $cmd -A "$CHAIN" -i "$TS_IF" -p tcp --dport "$DASHBOARD_PORT" -j RETURN
-  $cmd -A "$CHAIN" -i "$TS_IF" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$DASHBOARD_PORT" -j RETURN
-
-  #     - 蜜罐埠（PROXY Protocol）：僅限來自 Tailscale（若設定 TRUSTED_PROXY_IPS 則限定可信中繼 IP）
-  local trusted_list="${TRUSTED_PROXY_IPS:-}"
-  trusted_list="${trusted_list//,/ }"
-  if [[ -n "${trusted_list// /}" ]]; then
-    local proxy_ip
-    for proxy_ip in $trusted_list; do
-      if [[ "$family" == "v4" && "$proxy_ip" != *:* ]] || [[ "$family" == "v6" && "$proxy_ip" == *:* ]]; then
-        for port in $HONEYPOT_PORTS; do
-          $cmd -A "$CHAIN" -i "$TS_IF" -s "$proxy_ip" -p tcp --dport "$port" -j RETURN
-          $cmd -A "$CHAIN" -i "$TS_IF" -s "$proxy_ip" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
-        done
-      fi
-    done
-  else
-    for port in $HONEYPOT_PORTS; do
-      $cmd -A "$CHAIN" -i "$TS_IF" -p tcp --dport "$port" -j RETURN
-      $cmd -A "$CHAIN" -i "$TS_IF" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
+  if [[ "$family" == v4 ]]; then
+    local proxy_ip port
+    for proxy_ip in $TRUSTED_PROXY_IPS; do
+      for port in $HONEYPOT_PORTS; do
+        $cmd -A "$CHAIN" -i "$TS_IF" -o br-cowrie -s "$proxy_ip" -p tcp --dport 2222 \
+          -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
+      done
     done
   fi
-
-  # [7] 阻斷來自 Tailscale 的其他未授權容器存取（含非可信來源直連 PROXY Protocol 埠）
-  $cmd -A "$CHAIN" -i "$TS_IF" -m limit --limit 6/min --limit-burst 10 \
-      -j LOG --log-prefix "TS-TO-DOCKER-BLOCKED-${family}: " --log-level 4
-  $cmd -A "$CHAIN" -i "$TS_IF" -j DROP
-
-  # [8] 其他被 Docker 發布的埠（來源非 Tailscale，含從區網/外網直連蜜罐埠）：一律擋下，防止繞過 PROXY Protocol
-  $cmd -A "$CHAIN" -m conntrack --ctstate DNAT -m limit --limit 6/min --limit-burst 10 \
-      -j LOG --log-prefix "DOCKER-PUBLISHED-BLOCKED-${family}: " --log-level 4
+  $cmd -A "$CHAIN" -o br-cowrie -j DROP
   $cmd -A "$CHAIN" -m conntrack --ctstate DNAT -j DROP
 
   # 將 HONEYPOT-EGRESS 掛載到 DOCKER-USER 第 1 順位
@@ -455,40 +413,69 @@ apply_family_rules() {
   fi
 }
 
-start() {
-  apply_family_rules "v4"
-  apply_family_rules "v6"
-}
-
-# 輕量級順序修復：供 timer 與服務觸發使用，確保 ts-forward 永遠不會搶在 DOCKER-USER 前面
-enforce_order() {
-  ensure_forward_order "ipt4"
-  ensure_forward_order "ipt6"
-  local du4 du6
-  du4="$(ipt4 -S DOCKER-USER 2>/dev/null | awk '$1=="-A" && $2=="DOCKER-USER" {print $0; exit}')"
-  du6="$(ipt6 -S DOCKER-USER 2>/dev/null | awk '$1=="-A" && $2=="DOCKER-USER" {print $0; exit}')"
-  [[ "$du4" == *"-j $CHAIN"* ]] || apply_family_rules "v4"
-  [[ "$du6" == *"-j $CHAIN"* ]] || apply_family_rules "v6"
-}
-
-stop() {
+policy_snapshot() {
+  local cmd chain rules first expected
   for cmd in ipt4 ipt6; do
-    while $cmd -D DOCKER-USER -j "$CHAIN" 2>/dev/null; do :; done
-    $cmd -F "$CHAIN" 2>/dev/null || true
-    $cmd -X "$CHAIN" 2>/dev/null || true
+    for chain in INPUT FORWARD DOCKER-USER "$CHAIN"; do
+      rules="$($cmd -S "$chain")" || return 1
+      first="$(awk '$1=="-A" && !seen++ {print}' <<< "$rules")"
+      case "$chain" in
+        INPUT) expected="-A INPUT -i br-cowrie -j DROP" ;;
+        FORWARD) expected="-A FORWARD -j DOCKER-USER" ;;
+        DOCKER-USER) expected="-A DOCKER-USER -j $CHAIN" ;;
+        "$CHAIN") printf '%s\n' "$rules"; continue ;;
+      esac
+      [[ "$first" == "$expected" ]] || return 1
+    done
   done
+}
+
+start() {
+  rm -f /run/honeypot-firewall.policy
+  [[ -n "${TRUSTED_PROXY_IPS:-}" ]]
+  [[ "$(ufw status)" == *"Status: active"* ]]
+  apply_family_rules v4
+  apply_family_rules v6
+  policy_snapshot > /run/honeypot-firewall.policy
+}
+
+check_policy() {
+  local live
+  [[ "$(ufw status)" == *"Status: active"* ]] || return 1
+  live="$(policy_snapshot)" || return 1
+  [[ -n "$live" && "$live" == "$(cat /run/honeypot-firewall.policy)" ]]
+}
+
+check_sensor() {
+  check_policy || return 1
+  local network
+  network="$(docker inspect --format '{{.HostConfig.NetworkMode}}' cowrie)" || return 1
+  [[ "$(docker network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$network")" == br-cowrie ]] || return 1
+  [[ "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' cowrie)" == no ]]
+}
+
+guard() {
+  check_policy && return 0
+  systemctl stop honeypot-sensor.service || true
+  local names
+  names="$(docker ps -a --filter 'name=^/cowrie$' --format '{{.Names}}')" || return 1
+  if [[ "$names" == cowrie ]]; then
+    docker update --restart=no cowrie || return 1
+    docker stop cowrie || return 1
+  fi
+  return 1
 }
 
 case "${1:-}" in
   start)         start ;;
-  stop)          stop ;;
-  restart)       stop; start ;;
-  enforce-order) enforce_order ;;
+  check)         check_policy ;;
+  check-sensor)  check_sensor ;;
+  guard)         guard ;;
   status)
     echo "--- IPv4 ---"; ipt4 -nvL "$CHAIN"
     echo "--- IPv6 ---"; ipt6 -nvL "$CHAIN"
     ;;
-  *) echo "用法：$0 {start|stop|restart|enforce-order|status}" >&2; exit 2 ;;
+  *) echo "用法：$0 {start|check|status}" >&2; exit 2 ;;
 esac
 EOS
   chmod 755 "$EGRESS_BIN"
@@ -505,28 +492,40 @@ PartOf=docker.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/honeypot-egress.sh start
-ExecReload=/usr/local/sbin/honeypot-egress.sh enforce-order
-ExecStop=/usr/local/sbin/honeypot-egress.sh stop
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target docker.service
 EOS
   chmod 644 "$EGRESS_UNIT"
 
-  # 10-4. systemd 順序守護定時器：防止 Tailscale 動態重建 ts-forward 時插隊到 DOCKER-USER 前面
+  cat > "$SENSOR_UNIT" <<'EOS'
+[Unit]
+Description=Cowrie sensor with firewall startup check
+After=honeypot-egress.service
+BindsTo=honeypot-egress.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/honeypot-egress.sh check-sensor
+ExecStart=/usr/bin/docker start --attach cowrie
+ExecStop=/usr/bin/docker stop cowrie
+EOS
+  chmod 644 "$SENSOR_UNIT"
+
+  # 定期檢查隔離規則。發現規則變動時停止 Cowrie。
   cat > "$EGRESS_GUARD_UNIT" <<'EOS'
 [Unit]
-Description=檢查並鎖定 FORWARD 鏈中 DOCKER-USER 優先順序
+Description=Check Cowrie firewall and stop sensor on rule drift
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/honeypot-egress.sh enforce-order
+ExecStart=/usr/local/sbin/honeypot-egress.sh guard
 EOS
   chmod 644 "$EGRESS_GUARD_UNIT"
 
   cat > "$EGRESS_TIMER" <<'EOS'
 [Unit]
-Description=定期確認防火牆鏈順序未被 Tailscale 或 Docker 覆寫
+Description=Check Cowrie firewall periodically
 
 [Timer]
 OnBootSec=15s
@@ -544,24 +543,6 @@ EOS
 
 #------------------------------------------------------------------------------
 # 11. 自動回滾看門狗
-#------------------------------------------------------------------------------
-start_watchdog() {
-  local ufw_bin
-  ufw_bin="$(command -v ufw)"
-  rm -f "$CONFIRM_FILE"
-  setsid nohup bash -c "
-    sleep ${WATCHDOG_SECS}
-    if [ ! -f '${CONFIRM_FILE}' ]; then
-      '${ufw_bin}' --force disable
-      '${EGRESS_BIN}' stop
-      logger -t setup_firewall '逾時未確認，已自動回滾防火牆'
-    fi
-  " >/dev/null 2>&1 < /dev/null &
-  info "已啟動自動回滾看門狗：${WATCHDOG_SECS} 秒內未確認，將自動關閉防火牆"
-}
-
-#------------------------------------------------------------------------------
-# 12. 啟用規則與驗證
 #------------------------------------------------------------------------------
 enable_firewall() {
   info "啟用 UFW..."
@@ -584,15 +565,7 @@ verify_rules() {
   [[ -n "$out" ]] || die "驗證失敗：Port ${SSH_ADMIN_PORT} 不再監聽！"
   ok "管理 SSH（Port ${SSH_ADMIN_PORT}）規則存在且仍在監聽"
 
-  local fwd4 fwd6
-  fwd4="$(iptables -w 5 -S FORWARD | awk '$1=="-A" && $2=="FORWARD" {print $0; exit}')"
-  fwd6="$(ip6tables -w 5 -S FORWARD | awk '$1=="-A" && $2=="FORWARD" {print $0; exit}')"
-  if [[ "$fwd4" == *"-j DOCKER-USER"* && "$fwd6" == *"-j DOCKER-USER"* ]]; then
-    ok "IPv4 與 IPv6 FORWARD 鏈首位皆為 DOCKER-USER（優先於 ts-forward）"
-  else
-    warn "FORWARD 鏈首位非 DOCKER-USER，嘗試重新鎖定順序..."
-    "$EGRESS_BIN" enforce-order
-  fi
+  "$EGRESS_BIN" check || die "防火牆鏈驗證失敗"
 
   if timeout 6 getent hosts deb.debian.org >/dev/null 2>&1; then
     ok "主機 DNS 解析正常"
@@ -601,9 +574,6 @@ verify_rules() {
   fi
 }
 
-#------------------------------------------------------------------------------
-# 13. 主流程
-#------------------------------------------------------------------------------
 main() {
   echo "=============================================================="
   echo "  Cowrie 蜜罐主機：防火牆與防跳板設定（AWS EC2 + Tailscale 版）"
@@ -611,48 +581,37 @@ main() {
   echo "=============================================================="
 
   preflight
+  systemctl stop honeypot-sensor.service 2>/dev/null || true
+  stop_cowrie || die "無法確認 Cowrie 已停止，防火牆未變更"
   backup_current
+  systemctl stop honeypot-egress-guard.timer honeypot-egress-guard.service 2>/dev/null || true
+  rm -f /run/honeypot-firewall.policy
   configure_ufw
   install_egress_service
-
-  if (( WATCHDOG == 1 )) && [[ ! -t 0 ]]; then
-    warn "偵測不到互動式終端機，無法使用確認機制，已停用自動回滾看門狗。"
-    WATCHDOG=0
-  fi
-  (( WATCHDOG == 1 )) && start_watchdog
 
   enable_firewall
   verify_rules
   show_status
 
-  if (( WATCHDOG == 1 )); then
+  if (( WATCHDOG == 1 )) && [[ -t 0 ]]; then
     echo "=============================================================="
     echo " 【重要】請不要關閉這個視窗！"
     echo "  1. 另外開一個新終端機，測試能否連線："
     echo "       ssh -p ${SSH_ADMIN_PORT} <使用者>@<本機的 Tailscale IP>"
     echo "  2. 確認新連線成功後，回到這裡輸入大寫 OK 並按 Enter。"
-    echo "  3. ${WATCHDOG_SECS} 秒內未確認，防火牆會自動關閉。"
+    echo "  3. ${WATCHDOG_SECS} 秒內未確認，將還原 UFW 備份，Cowrie 維持停止。"
     echo "=============================================================="
     local ans=""
     read -r -t "$WATCHDOG_SECS" -p "請輸入 OK 確認：" ans || true
     echo
     if [[ "$ans" == "OK" ]]; then
-      local st
-      st="$(ufw status || true)"
-      if [[ "$st" != *"Status: active"* ]]; then
-        FINISHED=1
-        die "確認時間已逾時，看門狗已自動回滾。請重新執行腳本。"
-      fi
-      touch "$CONFIRM_FILE"
       ok "已確認，防火牆設定生效並持續保護中"
     else
       warn "未收到確認（輸入：'${ans}'），立即回滾"
-      do_rollback
-      FINISHED=1
       exit 1
     fi
   else
-    warn "未使用自動回滾機制。若發生無法連線，請用實體螢幕鍵盤執行：sudo $0 --rollback"
+    warn "未執行互動式連線確認。若發生無法連線，請用實體螢幕鍵盤執行：sudo $0 --rollback"
   fi
 
   FINISHED=1

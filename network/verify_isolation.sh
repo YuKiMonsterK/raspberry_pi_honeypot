@@ -29,7 +29,7 @@
 #     SSH_ADMIN_PORT       管理 SSH 埠（預設 22222）
 #
 #  注意：本腳本「不使用 set -e」，因為「測試失敗」本來就是正常的預期結果，
-#        由腳本自行統計 PASS/FAIL 並以結束碼回報（全數無 FAIL 為 0，否則為 1）。
+#        由腳本自行統計 PASS/FAIL；僅全部項目可確認且無 FAIL/WARN/SKIP 時回傳 0。
 #==============================================================================
 set -uo pipefail
 
@@ -190,23 +190,50 @@ expect_blocked() {
   fi
 }
 
-# 橫向移動隔離測試不依賴外網對照組
+# 容器探測若失敗，需看到過濾鏈的 DROP 計數增加才能歸因於防火牆。
+expect_container_blocked() {
+  local id="$1" title="$2" before after; shift 2
+  before="$(drop_counter)"
+  progress "$id $title"
+  if "$@"; then
+    result FAIL "$id" "$title" "被阻斷" "容器連得出去，隔離失效"
+  else
+    after="$(drop_counter)"
+    if (( after > before )); then
+      result PASS "$id" "$title" "被阻斷" "無法連線，且 Cowrie 的 DROP 計數增加"
+    else
+      result WARN "$id" "$title" "被阻斷" "無法連線，但 DROP 計數未增加，無法歸因於防火牆"
+    fi
+  fi
+}
+
+# 橫向移動隔離測試不依賴外網對照組；也不能把目標拒絕連線當成防火牆 PASS。
 expect_lateral_blocked() {
-  local id="$1" title="$2"; shift 2
+  local id="$1" title="$2" before after; shift 2
+  before="$(drop_counter)"
   progress "$id $title"
   if "$@"; then
     result FAIL "$id" "$title" "被阻斷" "容器竟可存取內部網路/主機！隔離失效"
   else
-    result PASS "$id" "$title" "被阻斷" "無法存取（已成功隔離）"
+    after="$(drop_counter)"
+    if (( after > before )); then
+      result PASS "$id" "$title" "被阻斷" "無法連線，且 Cowrie 的 DROP 計數增加"
+    else
+      result WARN "$id" "$title" "被阻斷" "無法連線，但轉送鏈與 INPUT 的 DROP 計數均未增加"
+    fi
   fi
 }
 
-# DROP 規則的封包計數（相容 iptables 與 ip6tables 欄位格式）
+# iptables -nvxL 欄位：pkts bytes target prot opt in out。
 drop_counter() {
-  local c4 c6
-  c4="$(iptables -w 5 -nvxL HONEYPOT-EGRESS 2>/dev/null | awk '$3=="DROP" && ($5=="docker0" || $5=="br-+" || $6=="docker0" || $6=="br-+") {s+=$1} END{print s+0}')"
-  c6="$(ip6tables -w 5 -nvxL HONEYPOT-EGRESS 2>/dev/null | awk '$3=="DROP" && ($5=="docker0" || $5=="br-+" || $6=="docker0" || $6=="br-+") {s+=$1} END{print s+0}')"
-  echo $(( c4 + c6 ))
+  local command chain rules total=0
+  for command in iptables ip6tables; do
+    for chain in HONEYPOT-EGRESS INPUT; do
+      rules="$("$command" -w 5 -nvxL "$chain" 2>/dev/null)" || continue
+      total=$(( total + $(awk '$3=="DROP" && $6=="br-cowrie" {s+=$1} END{printf "%.0f", s}' <<< "$rules") ))
+    done
+  done
+  printf '%s\n' "$total"
 }
 
 #------------------------------------------------------------------------------
@@ -312,11 +339,14 @@ else
     fi
 
     # 2.0c 記憶體、CPU、PID 數量限制檢查
-    MEM_LIM="$(docker inspect -f '{{.HostConfig.Memory}}' "$CNAME" 2>/dev/null || echo 0)"
-    if [[ "$MEM_LIM" =~ ^[0-9]+$ ]] && (( MEM_LIM > 0 )); then
+    MEM_LIM="$(docker inspect -f '{{.HostConfig.Memory}}' "$CNAME" 2>/dev/null || true)"
+    MEM_SUPPORT="$(docker info --format '{{.MemoryLimit}}' 2>/dev/null || true)"
+    if [[ "$MEM_SUPPORT" == false ]]; then
+      result FAIL "2.0c" "Cowrie 記憶體限制" "主機支援並已套用上限" "Docker 主機不支援記憶體限制，請先檢查 memory cgroup"
+    elif [[ "$MEM_LIM" =~ ^[0-9]+$ ]] && (( MEM_LIM > 0 )); then
       result PASS "2.0c" "Cowrie 記憶體限制" "已設定上限" "$(( MEM_LIM / 1024 / 1024 )) MiB"
     else
-      result FAIL "2.0c" "Cowrie 記憶體限制" "已設定上限" "無限制"
+      result FAIL "2.0c" "Cowrie 記憶體限制" "已設定上限" "容器沒有上限，請依 Compose 重新建立並核對 512 MiB"
     fi
 
     CPU_NANO="$(docker inspect -f '{{.HostConfig.NanoCpus}}' "$CNAME" 2>/dev/null || echo 0)"
@@ -338,12 +368,15 @@ else
 
     # 2.0f Cowrie Port Mapping 檢查
     PORT_MAP="$(docker port "$CNAME" 2222/tcp 2>/dev/null | head -n1 || true)"
+    TS_BIND_IP="$(ip -4 addr show "$TS_IF" 2>/dev/null | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}' || true)"
     if [[ -z "$PORT_MAP" ]]; then
       result FAIL "2.0f" "Cowrie Port Mapping" "僅發布至 Tailscale IP" "docker ps 未顯示 2222/tcp 發布埠"
     elif [[ "$PORT_MAP" == 0.0.0.0:* || "$PORT_MAP" == "[::]:"* || "$PORT_MAP" == :::* ]]; then
-      result WARN "2.0f" "Cowrie Port Mapping" "僅發布至 Tailscale IP" "發布於全介面（${PORT_MAP}），建議僅綁定 HONEYPOT_BIND_IP"
+      result FAIL "2.0f" "Cowrie Port Mapping" "僅發布至 Tailscale IP" "發布於全介面（${PORT_MAP}），可能繞過中繼"
+    elif [[ -n "$TS_BIND_IP" && "$PORT_MAP" == "$TS_BIND_IP:"* ]]; then
+      result PASS "2.0f" "Cowrie Port Mapping" "僅發布至 Tailscale IP" "${PORT_MAP} -> 2222/tcp"
     else
-      result PASS "2.0f" "Cowrie Port Mapping" "僅發布至指定位址" "${PORT_MAP} -> 2222/tcp"
+      result WARN "2.0f" "Cowrie Port Mapping" "僅發布至 Tailscale IP" "實際 ${PORT_MAP}，Tailscale IP=${TS_BIND_IP:-未偵測到}"
     fi
 
     # 2.0g Dashboard 容器運行狀態
@@ -355,6 +388,14 @@ else
     fi
     if [[ -n "$DASH_NAME" ]]; then
       result PASS "2.0g" "Dashboard 容器狀態" "運行中" "運行中（${DASH_NAME}）"
+      DASH_MAP="$(docker port "$DASH_NAME" 8501/tcp 2>/dev/null | head -n1 || true)"
+      if [[ "$DASH_MAP" == 127.0.0.1:* || "$DASH_MAP" == "[::1]:"* ]]; then
+        result PASS "2.0h" "Dashboard 本機發布" "綁定 loopback" "${DASH_MAP}"
+      elif [[ -z "$DASH_MAP" ]]; then
+        result WARN "2.0h" "Dashboard Tailscale 連線" "Tailscale 裝置可連線" "未偵測到容器發布埠"
+      else
+        result INFO "2.0h" "Dashboard 發布位址" "需另行測試遠端連線" "$DASH_MAP"
+      fi
     else
       result WARN "2.0g" "Dashboard 容器狀態" "運行中" "目前未出現在運行中容器清單"
     fi
@@ -363,16 +404,16 @@ else
       COUNTER_BEFORE="$(drop_counter)"
 
       if (( C_HELPER == 1 )); then
-        expect_blocked "2.1" "容器 IPv4 Ping 外部 8.8.8.8" probe_c_ping4
-        expect_blocked "2.2" "容器 IPv6 Ping 外部 2606:4700:4700::1111" probe_c_ping6
-        expect_blocked "2.3" "容器 wget 外部網頁 http://1.1.1.1" probe_c_wget
+        expect_container_blocked "2.1" "容器 IPv4 Ping 外部 8.8.8.8" probe_c_ping4
+        expect_container_blocked "2.2" "容器 IPv6 Ping 外部 2606:4700:4700::1111" probe_c_ping6
+        expect_container_blocked "2.3" "容器 wget 外部網頁 http://1.1.1.1" probe_c_wget
       else
         result SKIP "2.1" "容器輔助映像測試" "被阻斷" "本機無 ${HELPER_IMAGE}（可先 docker pull ${HELPER_IMAGE} 後重跑）"
       fi
 
       if (( C_PY == 1 )); then
-        expect_blocked "2.4" "Cowrie 容器內 IPv4 直連 1.1.1.1:443" probe_cowrie_tcp "1.1.1.1" "443"
-        expect_blocked "2.5" "Cowrie 容器內 IPv6 直連 [2606:4700:4700::1111]:443" probe_cowrie_tcp6 "2606:4700:4700::1111" "443"
+        expect_container_blocked "2.4" "Cowrie 容器內 IPv4 直連 1.1.1.1:443" probe_cowrie_tcp "1.1.1.1" "443"
+        expect_container_blocked "2.5" "Cowrie 容器內 IPv6 直連 [2606:4700:4700::1111]:443" probe_cowrie_tcp6 "2606:4700:4700::1111" "443"
       else
         result SKIP "2.4" "Cowrie 容器內 Python 直連測試" "被阻斷" "容器內找不到 python3"
       fi
@@ -529,7 +570,7 @@ EGRESS4_HP_OPEN="$(iptables -w 5 -S HONEYPOT-EGRESS 2>/dev/null | grep -E "(--dp
 EGRESS6_HP_OPEN="$(ip6tables -w 5 -S HONEYPOT-EGRESS 2>/dev/null | grep -E "(--dport ${HP_FIRST}|--ctorigdstport ${HP_FIRST}).*-j RETURN" | grep -v -- "-i ${TS_IF}" || true)"
 
 if [[ -n "$UFW_HP_OPEN" || -n "$EGRESS4_HP_OPEN" || -n "$EGRESS6_HP_OPEN" ]]; then
-  result FAIL "5.6" "PROXY Protocol 可信來源防火牆限制" "僅限 ${TS_IF}（及可信中繼 IP）" "存在未限縮介面的 ${HP_FIRST}/tcp 放行規則，請執行 setup_firewall.sh 修正"
+  result FAIL "5.6" "PROXY Protocol 可信來源防火牆限制" "僅限 ${TS_IF}（及可信中繼 IP）" "存在未限縮介面的 ${HP_FIRST}/tcp 放行規則；需另行修正 UFW/容器規則"
 elif [[ -n "${TRUSTED_PROXY_IPS//[, ]/}" ]]; then
   result PASS "5.6" "PROXY Protocol 可信來源防火牆限制" "僅限可信中繼 IP" "已限制於 ${TS_IF} 來源：${TRUSTED_PROXY_IPS}"
 else
@@ -544,6 +585,12 @@ if [[ -n "$DU4_POS" && ( -z "$TS4_POS" || "$DU4_POS" -lt "$TS4_POS" ) ]]; then
   result PASS "5.7" "IPv4 FORWARD 鏈順序（DOCKER-USER 優先於 ts-forward）" "DOCKER-USER 在前" "DOCKER-USER 第 ${DU4_POS} 順位（ts-forward 第 ${TS4_POS:-無} 順位）"
 else
   result FAIL "5.7" "IPv4 FORWARD 鏈順序（DOCKER-USER 優先於 ts-forward）" "DOCKER-USER 在前" "順序錯誤！DOCKER-USER=${DU4_POS:-無}, ts-forward=${TS4_POS:-無}"
+fi
+
+if /usr/local/sbin/honeypot-egress.sh check; then
+  result PASS "5.7a" "Cowrie 防火牆規則完整性" "與啟動時一致" "IPv4 / IPv6 已核對"
+else
+  result FAIL "5.7a" "Cowrie 防火牆規則完整性" "與啟動時一致" "規則或鏈順序已改變"
 fi
 
 # 5.8 嚴格檢查 IPv6 FORWARD 鏈中 DOCKER-USER 是否排在 ts-forward 之前
@@ -624,10 +671,10 @@ if (( FAIL > 0 )); then
   printf '   %s%s ✘ 結論：存在隔離缺口，禁止正式公開！請依 FAIL 項目修正 %s\n' "$BG_R" "$BOLD" "$C0"
   RC=1
 elif (( WARN > 0 || SKIP > 0 )); then
-  printf '   %s%s ⚠ 結論：無嚴重缺口，請確認 WARN/SKIP 項目後即可公開 %s\n' "$BG_Y" "$BOLD" "$C0"
-  RC=0
+  printf '   %s%s ⚠ 結論：尚有未確認項目，查明 WARN/SKIP 後再公開 %s\n' "$BG_Y" "$BOLD" "$C0"
+  RC=1
 else
-  printf '   %s%s ✔ 結論：全數通過上線前安全驗證，可正式啟用 AWS EC2 公開中繼 %s\n' "$BG_G" "$BOLD" "$C0"
+  printf '   %s%s ✔ 結論：此腳本檢查已通過；仍須完成私網白名單與重啟的實機驗收 %s\n' "$BG_G" "$BOLD" "$C0"
   RC=0
 fi
 hr

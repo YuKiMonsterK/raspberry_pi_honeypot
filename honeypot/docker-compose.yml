@@ -2,13 +2,19 @@ services:
   cowrie:
     image: cowrie/cowrie@sha256:797d45ca8823d313bec0994232b982f3b99412d4e68e234608d6c1f78d32e3fe
     container_name: cowrie
-    restart: always
+    restart: "no"
+    profiles: [sensor]
+    networks: [sensor]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
     cpus: "1.0"
     mem_limit: 512m
     ports:
       - "${HONEYPOT_BIND_IP:?HONEYPOT_BIND_IP is required}:22:2222"
     volumes:
-      - ../../honeypot/logs:/cowrie/cowrie-git/var/log/cowrie
+      - ./logs:/cowrie/cowrie-git/var/log/cowrie
       - ./etc/userdb.txt:/cowrie/cowrie-git/etc/userdb.txt:ro
       - ./etc/cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
     logging:
@@ -25,4 +31,11 @@ services:
     ports:
       - "127.0.0.1:8501:8501"
     volumes:
-      - ../../honeypot/logs:/logs:ro
+      - ./logs:/logs:ro
+
+networks:
+  sensor:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-cowrie
+    enable_ipv6: false
