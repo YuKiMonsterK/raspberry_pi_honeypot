@@ -13,7 +13,7 @@
 #  【規則總覽】
 #   入站：
 #     22222/tcp  管理用 SSH  → 只允許從 tailscale0 進來（成員 A 使用）
-#     22/tcp     Cowrie 蜜罐 → 允許來自外部及 tailscale0（AWS EC2 中繼轉發）
+#     22/tcp     Cowrie 蜜罐 → 僅允許來自 tailscale0（並可限定 TRUSTED_PROXY_IPS 為 AWS EC2 中繼）
 #     8501/tcp   Streamlit   → 只允許從 tailscale0 進來
 #     其餘一律拒絕
 #   出站（防跳板 Egress Filtering - IPv4 & IPv6 雙重隔離）：
@@ -41,6 +41,7 @@ TS_IF="${TS_IF:-tailscale0}"                   # Tailscale 虛擬網卡名稱
 ALLOW_HOST_WEB_OUT="${ALLOW_HOST_WEB_OUT:-yes}"
 ALLOW_CONTAINER_DNS_NTP="${ALLOW_CONTAINER_DNS_NTP:-no}"
 ADMIN_ALLOW_ANYWHERE="${ADMIN_ALLOW_ANYWHERE:-no}"
+TRUSTED_PROXY_IPS="${TRUSTED_PROXY_IPS:-}"      # 可信 PROXY Protocol 來源 IP（空白或逗號分隔）
 WATCHDOG_SECS="${WATCHDOG_SECS:-180}"
 
 #------------------------------------------------------------------------------
@@ -261,11 +262,21 @@ configure_ufw() {
     ufw allow in on "$TS_IF" to any port "$SSH_ADMIN_PORT" proto tcp comment 'Admin SSH via Tailscale' >/dev/null
   fi
 
-  # (2) 蜜罐埠（允許外部及 AWS EC2 中繼透過 tailscale0 轉發連入）
-  local p
-  for p in $HONEYPOT_PORTS; do
-    ufw allow in to any port "$p" proto tcp comment 'Cowrie honeypot' >/dev/null
-  done
+  # (2) 蜜罐埠（PROXY Protocol 端點：僅限透過 tailscale0 連入，可再以 TRUSTED_PROXY_IPS 限定 AWS EC2 中繼）
+  local p proxy_ip trusted_list
+  trusted_list="${TRUSTED_PROXY_IPS//,/ }"
+  if [[ -n "${trusted_list// /}" ]]; then
+    for p in $HONEYPOT_PORTS; do
+      for proxy_ip in $trusted_list; do
+        ufw allow in on "$TS_IF" from "$proxy_ip" to any port "$p" proto tcp comment 'Cowrie PROXY Protocol trusted relay' >/dev/null
+      done
+    done
+  else
+    warn "未設定 TRUSTED_PROXY_IPS：蜜罐埠 (${HONEYPOT_PORTS}) 對 ${TS_IF} 全網段開放，建議指定 AWS EC2 Tailscale IP 以完整限制 PROXY Protocol 來源"
+    for p in $HONEYPOT_PORTS; do
+      ufw allow in on "$TS_IF" to any port "$p" proto tcp comment 'Cowrie honeypot via Tailscale' >/dev/null
+    done
+  fi
 
   # (3) Streamlit 儀表板：僅限 Tailscale
   ufw allow in on "$TS_IF" to any port "$DASHBOARD_PORT" proto tcp comment 'Streamlit via Tailscale' >/dev/null
@@ -317,6 +328,7 @@ TS_IF="${TS_IF}"
 HONEYPOT_PORTS="${HONEYPOT_PORTS}"
 DASHBOARD_PORT="${DASHBOARD_PORT}"
 ALLOW_CONTAINER_DNS_NTP="${ALLOW_CONTAINER_DNS_NTP}"
+TRUSTED_PROXY_IPS="${TRUSTED_PROXY_IPS}"
 EOF
   chmod 644 "$EGRESS_CONF"
 
@@ -399,24 +411,37 @@ apply_family_rules() {
     $cmd -A "$CHAIN" -i "$b" -j DROP
   done
 
-  # [6] 入站精準放行：來自 Tailscale（包含 AWS EC2 中繼轉發）進入蜜罐埠與儀表板埠
-  for port in $HONEYPOT_PORTS $DASHBOARD_PORT; do
-    $cmd -A "$CHAIN" -i "$TS_IF" -p tcp --dport "$port" -j RETURN
-    $cmd -A "$CHAIN" -i "$TS_IF" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
-  done
+  # [6] 入站精準放行：
+  #     - 儀表板埠：僅限來自 Tailscale 介面
+  $cmd -A "$CHAIN" -i "$TS_IF" -p tcp --dport "$DASHBOARD_PORT" -j RETURN
+  $cmd -A "$CHAIN" -i "$TS_IF" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$DASHBOARD_PORT" -j RETURN
 
-  # [7] 阻斷來自 Tailscale 的其他未授權容器存取（避免其他 Tailscale 節點亂掃容器）
+  #     - 蜜罐埠（PROXY Protocol）：僅限來自 Tailscale（若設定 TRUSTED_PROXY_IPS 則限定可信中繼 IP）
+  local trusted_list="${TRUSTED_PROXY_IPS:-}"
+  trusted_list="${trusted_list//,/ }"
+  if [[ -n "${trusted_list// /}" ]]; then
+    local proxy_ip
+    for proxy_ip in $trusted_list; do
+      if [[ "$family" == "v4" && "$proxy_ip" != *:* ]] || [[ "$family" == "v6" && "$proxy_ip" == *:* ]]; then
+        for port in $HONEYPOT_PORTS; do
+          $cmd -A "$CHAIN" -i "$TS_IF" -s "$proxy_ip" -p tcp --dport "$port" -j RETURN
+          $cmd -A "$CHAIN" -i "$TS_IF" -s "$proxy_ip" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
+        done
+      fi
+    done
+  else
+    for port in $HONEYPOT_PORTS; do
+      $cmd -A "$CHAIN" -i "$TS_IF" -p tcp --dport "$port" -j RETURN
+      $cmd -A "$CHAIN" -i "$TS_IF" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
+    done
+  fi
+
+  # [7] 阻斷來自 Tailscale 的其他未授權容器存取（含非可信來源直連 PROXY Protocol 埠）
   $cmd -A "$CHAIN" -i "$TS_IF" -m limit --limit 6/min --limit-burst 10 \
       -j LOG --log-prefix "TS-TO-DOCKER-BLOCKED-${family}: " --log-level 4
   $cmd -A "$CHAIN" -i "$TS_IF" -j DROP
 
-  # [8] 蜜罐埠：允許其他來源（如本機網卡直接對外）連入誘捕
-  for port in $HONEYPOT_PORTS; do
-    $cmd -A "$CHAIN" -p tcp --dport "$port" -j RETURN
-    $cmd -A "$CHAIN" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$port" -j RETURN
-  done
-
-  # [9] 其他被 Docker 發布的埠（來源非 Tailscale）：一律擋下
+  # [8] 其他被 Docker 發布的埠（來源非 Tailscale，含從區網/外網直連蜜罐埠）：一律擋下，防止繞過 PROXY Protocol
   $cmd -A "$CHAIN" -m conntrack --ctstate DNAT -m limit --limit 6/min --limit-burst 10 \
       -j LOG --log-prefix "DOCKER-PUBLISHED-BLOCKED-${family}: " --log-level 4
   $cmd -A "$CHAIN" -m conntrack --ctstate DNAT -j DROP
@@ -439,8 +464,11 @@ start() {
 enforce_order() {
   ensure_forward_order "ipt4"
   ensure_forward_order "ipt6"
-  ipt4 -C DOCKER-USER -j "$CHAIN" 2>/dev/null || start
-  ipt6 -C DOCKER-USER -j "$CHAIN" 2>/dev/null || start
+  local du4 du6
+  du4="$(ipt4 -S DOCKER-USER 2>/dev/null | awk '$1=="-A" && $2=="DOCKER-USER" {print $0; exit}')"
+  du6="$(ipt6 -S DOCKER-USER 2>/dev/null | awk '$1=="-A" && $2=="DOCKER-USER" {print $0; exit}')"
+  [[ "$du4" == *"-j $CHAIN"* ]] || apply_family_rules "v4"
+  [[ "$du6" == *"-j $CHAIN"* ]] || apply_family_rules "v6"
 }
 
 stop() {
